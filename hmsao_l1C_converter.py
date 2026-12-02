@@ -107,11 +107,20 @@ def main(config: L1CConfig):
             # print(f"Processing file: {fn.name}...", end='', flush=True)
             ds = xr.open_dataset(fn)
             ss = ds.copy()
-            # ss = ss.sel(wavelength=calibds.wavelength.data)  # ADDED FOR NOW CHECK IT LATER
-            ss = ss.sel(za = calibds.za.data)  # ADDED FOR NOW CHECK IT LATER
+            # select by LABEL on the za rows both products share (B7): .sel raises KeyError if the
+            # wavelength grids ever differ, instead of silently multiplying mismatched pixels.
+            za_common = np.intersect1d(ss.za.values, calibds.za.values)
+            ss = ss.sel(za=za_common)
+            k = calibds[id].sel(za=za_common, wavelength=ss.wavelength.values)
             dwl = np.mean(np.diff(ds.wavelength.data))
-            ss.countrate.data = ss.countrate.data * calibds[id].data / dwl
-            ss.noise.data = ss.noise.data * calibds[id].data / dwl # currently ignoring noise in calibration
+            ss['countrate'] = ss.countrate * k.values / dwl
+            # random noise: k treated as exact here (its error is systematic, kept separately below)
+            ss['noise'] = ss.noise * k.values / dwl
+            # calibration (systematic) error, fully correlated in time: I * (k_err / k).
+            # NOT added to `noise`; L2 propagates it linearly.
+            if f'{id}_err' in calibds:
+                kerr = calibds[f'{id}_err'].sel(za=za_common, wavelength=ss.wavelength.values)
+                ss['cal_err'] = np.abs(ss['countrate']) * (kerr.values / k.values)
 
             all_vars = list(ds.coords) + list(ds.keys())
             for var in all_vars:
@@ -128,6 +137,13 @@ def main(config: L1CConfig):
             ss['countrate'].attrs.update({'long_name': 'Calibrated Intensity'})
             ss = ss.rename_vars({'countrate': 'intensity'})
             ss['noise'].attrs.update({'units': units})
+            ss['noise'].attrs.update({'description': '1-sigma random error (read + shot + dark model), resampled; see L1A noise note'})
+            if 'cal_err' in ss:
+                ss['cal_err'].attrs = {
+                    'units': units,
+                    'long_name': 'Calibration uncertainty',
+                    'description': '1-sigma systematic calibration error |I|*k_err/k. Fully correlated in time; propagate linearly, not in quadrature.',
+                }
 
             attrs = {k: v for k, v in ds.attrs.items() if k not in 'unit'}
             ss.attrs = attrs
